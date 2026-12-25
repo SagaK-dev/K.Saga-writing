@@ -216,3 +216,45 @@ def test_svg_asset_has_active_content_restrictions():
     assert response.status_code == 200
     assert response.headers['content-security-policy'] == "sandbox; default-src 'none'"
     assert response.headers['x-content-type-options'] == 'nosniff'
+
+
+@pytest.mark.parametrize('updates', [
+    {'cols': 0},
+    {'cols': 12, 'rows': 18, 'orientation': 'landscape'},
+    {'cols': '6'},
+    {'font_name': None},
+    {'charset': [0xD800]},
+    {'charset': [65,65]},
+    {'id': 123},
+    {'created_at': None},
+    {'glyphs': {'12354': {'selected': 0, 'variants': [{'directory': 123, 'source': 'scans/test.png'}]}}},
+])
+def test_import_rejects_invalid_metadata_without_persistence(updates):
+    p = project('あ')
+    existing = [d['id'] for d in storage.list_projects()]
+    p.update(updates)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf,'w') as z:
+        z.writestr('project.json', json.dumps(p))
+    client = TestClient(app)
+    response = client.post('/api/projects/import', files={'file':('bad.zip',buf.getvalue(),'application/zip')})
+    assert response.status_code == 422, response.text
+    assert [d['id'] for d in storage.list_projects()] == existing
+
+
+@pytest.mark.parametrize('names', [
+    ('scans/a.png', 'scans//a.png'),
+    ('scans/a.png', 'scans/A.PNG'),
+    ('scans/a.png', 'scans/a.png:stream'),
+])
+def test_import_rejects_portable_path_aliases(names):
+    p = project('あ')
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf,'w') as z:
+        z.writestr('project.json', json.dumps(p))
+        for name in names:
+            z.writestr(name, 'data')
+    client = TestClient(app)
+    response = client.post('/api/projects/import', files={'file':('bad.zip',buf.getvalue(),'application/zip')})
+    assert response.status_code == 422, response.text
+    assert len(storage.list_projects()) == 1
