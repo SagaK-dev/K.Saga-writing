@@ -1,6 +1,6 @@
 """Project persistence. IDs and paths are bounded and never user-supplied filenames."""
 from __future__ import annotations
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import json, os, uuid, zipfile, io, shutil, re
 from datetime import datetime, timezone
 
@@ -58,6 +58,9 @@ def create(name: str, codepoints: list[int], page_size: str, orientation: str, c
          'created_at': datetime.now(timezone.utc).isoformat(), 'font_version': '1.000',
          'designer': 'K.Saga', 'license': 'Personal use only. Redistribution prohibited.',
          'copyright': 'Copyright (c) K.Saga. All rights reserved.', 'processing': {'threshold': 22, 'smooth': 0.0018}}
+    # Validate the layout before creating any persistent project files.
+    from . import templates
+    templates.page_layout(p, 0)
     save(p)
     audit(pid,'create',{'font_name':name,'target_count':len(codepoints)})
     for folder in ['scans', 'glyphs', 'exports']:
@@ -96,8 +99,10 @@ def import_zip(content: bytes) -> dict:
         info = z.infolist()
         if len(info) > 30000 or sum(i.file_size for i in info) > 500_000_000:
             raise ValueError('ZIP expansion limit exceeded')
-        if any(i.is_dir() is False and (i.filename.startswith('/') or '..' in Path(i.filename).parts or '\\' in i.filename) for i in info):
+        if any(i.filename.startswith('/') or '..' in Path(i.filename).parts or '\\' in i.filename or PureWindowsPath(i.filename).drive for i in info):
             raise ValueError('Unsafe archive path')
+        if len({i.filename for i in info}) != len(info):
+            raise ValueError('Duplicate archive path')
         if any((i.external_attr >> 16) & 0o170000 == 0o120000 for i in info):
             raise ValueError('Symbolic links are not allowed')
         if 'project.json' not in z.namelist():
