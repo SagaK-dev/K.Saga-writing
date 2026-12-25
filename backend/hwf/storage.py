@@ -1,6 +1,6 @@
 """Project persistence. IDs and paths are bounded and never user-supplied filenames."""
 from __future__ import annotations
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import json, os, uuid, zipfile, io, shutil, re
 from datetime import datetime, timezone
 
@@ -101,7 +101,12 @@ def import_zip(content: bytes) -> dict:
             raise ValueError('ZIP expansion limit exceeded')
         if any(i.filename.startswith('/') or '..' in Path(i.filename).parts or '\\' in i.filename or PureWindowsPath(i.filename).drive for i in info):
             raise ValueError('Unsafe archive path')
-        if len({i.filename for i in info}) != len(info):
+        paths = [PurePosixPath(i.filename).as_posix() for i in info]
+        if any(path in ('.', '') or path != i.filename.rstrip('/') or any(':' in part for part in PurePosixPath(path).parts)
+               for path, i in zip(paths, info)):
+            raise ValueError('Unsafe archive path')
+        # Reject aliases on both case-sensitive and case-insensitive systems.
+        if len({path.casefold() for path in paths}) != len(paths):
             raise ValueError('Duplicate archive path')
         if any((i.external_attr >> 16) & 0o170000 == 0o120000 for i in info):
             raise ValueError('Symbolic links are not allowed')
@@ -110,24 +115,36 @@ def import_zip(content: bytes) -> dict:
         obj = json.loads(z.read('project.json'))
         if not isinstance(obj,dict) or not isinstance(obj.get('glyphs'),dict):
             raise ValueError('Invalid project data')
-        if not isinstance(obj.get('charset'),list) or not 1<=len(obj['charset'])<=25000 or any(not isinstance(cp,int) or not 0<=cp<=0x10FFFF for cp in obj['charset']):
+        charset = obj.get('charset')
+        if not isinstance(charset,list) or not 1<=len(charset)<=25000 or any(type(cp) is not int or not 0<=cp<=0x10FFFF or 0xD800<=cp<=0xDFFF for cp in charset) or len(set(charset)) != len(charset):
             raise ValueError('Invalid character list')
+        name = obj.get('font_name')
+        if not isinstance(name,str) or not 1<=len(name)<=80 or any(ord(c)<32 or 0xD800<=ord(c)<=0xDFFF for c in name):
+            raise ValueError('Invalid font name')
+        if not isinstance(obj.get('created_at'),str):
+            raise ValueError('Invalid creation date')
+        if obj.get('page_size') not in ('A4','A3') or obj.get('orientation') not in ('portrait','landscape'):
+            raise ValueError('Invalid paper format')
+        if type(obj.get('cols')) is not int or not 2<=obj['cols']<=12 or type(obj.get('rows')) is not int or not 2<=obj['rows']<=18:
+            raise ValueError('Invalid grid dimensions')
+        if not isinstance(obj.get('id'),str):
+            raise ValueError('Invalid project ID')
+        project_dir(obj['id'])
+        # A valid-looking archive must pass the same layout gate as creation.
+        from . import templates
+        templates.page_layout(obj, 0)
         for key,record in obj['glyphs'].items():
-            if not key.isdecimal() or int(key) not in obj['charset'] or not isinstance(record,dict):
+            if not key.isascii() or not key.isdecimal() or key != str(int(key)) or int(key) not in charset or not isinstance(record,dict):
                 raise ValueError('Invalid glyph index')
             variants=record.get('variants',[])
-            if not isinstance(variants,list) or not variants or not isinstance(record.get('selected'),int) or not 0<=record['selected']<len(variants):
+            if not isinstance(variants,list) or not variants or type(record.get('selected')) is not int or not 0<=record['selected']<len(variants):
                 raise ValueError('Invalid glyph variants')
             for v in variants:
                 directory=v.get('directory','') if isinstance(v,dict) else ''
-                if not re.fullmatch(r'glyphs/[0-9A-F]{6}/v[0-9]{3,6}',directory) or directory.split('/')[1]!=f'{int(key):06X}':
+                if not isinstance(directory,str) or not re.fullmatch(r'glyphs/[0-9A-F]{6}/v[0-9]{3,6}',directory) or directory.split('/')[1]!=f'{int(key):06X}':
                     raise ValueError('Invalid glyph file directory')
-                if not re.fullmatch(r'scans/[a-zA-Z0-9_.-]+\.png',v.get('source','')):
+                if not isinstance(v.get('source'),str) or not re.fullmatch(r'scans/[a-zA-Z0-9_.-]+\.png',v['source']):
                     raise ValueError('Invalid source path')
-        old = obj.get('id')
-        if not old:
-            raise ValueError('Missing project ID')
-        project_dir(old)  # validate input UUID
         new = str(uuid.uuid4())
         dest = project_dir(new)
         dest.mkdir(parents=True)
