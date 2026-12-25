@@ -181,3 +181,38 @@ def test_api_create_template_and_build():
 def test_invalid_file():
     with pytest.raises(ValueError):
         scanner.decode_upload(b'not a real image','foo.png')
+
+
+def test_invalid_grid_does_not_persist_project():
+    client = TestClient(app)
+    response = client.post('/api/projects', json={'font_name':'Test','charset':'custom',
+                           'custom_text':'A','cols':12,'rows':18,'orientation':'landscape'})
+    assert response.status_code == 422
+    assert client.get('/api/projects').json() == []
+
+
+def test_invalid_zip_returns_client_error():
+    client = TestClient(app)
+    response = client.post('/api/projects/import', files={'file':('bad.zip',b'bad','application/zip')})
+    assert response.status_code == 422
+    assert client.get('/api/projects').json() == []
+
+
+@pytest.mark.parametrize('path', ['C:/outside.txt', '../outside/'])
+def test_import_rejects_windows_drive_and_unsafe_directories(path):
+    p = project('あ')
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf,'w') as z:
+        z.writestr(path, 'bad')
+        z.writestr('project.json',json.dumps(p))
+    with pytest.raises(ValueError, match='Unsafe archive'):
+        storage.import_zip(buf.getvalue())
+
+
+def test_svg_asset_has_active_content_restrictions():
+    p = project('あ')
+    scanner.read_page(ink_image(p),p)
+    response = TestClient(app).get(f"/api/projects/{p['id']}/glyphs/{ord('あ')}/asset/svg")
+    assert response.status_code == 200
+    assert response.headers['content-security-policy'] == "sandbox; default-src 'none'"
+    assert response.headers['x-content-type-options'] == 'nosniff'
