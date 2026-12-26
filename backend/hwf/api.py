@@ -161,7 +161,9 @@ def export_artifact(pid:str,filename:str):
 @app.get('/api/projects/{pid}/archive')
 def archive(pid:str):
     lookup(pid)
-    return Response(storage.export_zip(pid),media_type='application/zip',headers={'Content-Disposition':'attachment; filename="HandwriteFont-project.zip"'})
+    try: content=storage.export_zip(pid)
+    except (ValueError,OSError) as e:raise HTTPException(status_code=422,detail=str(e)) from e
+    return Response(content,media_type='application/zip',headers={'Content-Disposition':'attachment; filename="HandwriteFont-project.zip"'})
 
 
 @app.post('/api/projects/import')
