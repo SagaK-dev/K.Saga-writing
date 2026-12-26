@@ -4,6 +4,10 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 import json, os, uuid, zipfile, io, shutil, re
 from datetime import datetime, timezone
 
+MAX_ARCHIVE_BYTES = 100_000_000
+MAX_EXPANDED_BYTES = 500_000_000
+MAX_ARCHIVE_FILES = 30_000
+
 ROOT = Path(os.environ.get('HWF_DATA_DIR', str(Path.home() / '.handwritefont'))).resolve()
 
 
@@ -84,20 +88,33 @@ def list_projects() -> list[dict]:
 def export_zip(pid: str) -> bytes:
     base = project_dir(pid)
     get(pid)
+    files = []
+    total = 0
+    for f in base.rglob('*'):
+        if f.is_symlink():
+            raise ValueError('Cannot export symbolic links')
+        if f.is_file():
+            files.append(f)
+            total += f.stat().st_size
+            if len(files) > MAX_ARCHIVE_FILES or total > MAX_EXPANDED_BYTES:
+                raise ValueError('Project exceeds archive expansion limit')
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, 'w', compression=zipfile.ZIP_DEFLATED) as z:
-        for f in base.rglob('*'):
-            if f.is_file() and f.stat().st_size < 100_000_000:
-                z.write(f, f.relative_to(base).as_posix())
+        for f in files:
+            z.write(f, f.relative_to(base).as_posix())
+            if buffer.tell() > MAX_ARCHIVE_BYTES:
+                raise ValueError('Project ZIP is too large')
+    if buffer.tell() > MAX_ARCHIVE_BYTES:
+        raise ValueError('Project ZIP is too large')
     return buffer.getvalue()
 
 
 def import_zip(content: bytes) -> dict:
-    if len(content) > 100_000_000:
+    if len(content) > MAX_ARCHIVE_BYTES:
         raise ValueError('ZIP is too large')
     with zipfile.ZipFile(io.BytesIO(content)) as z:
         info = z.infolist()
-        if len(info) > 30000 or sum(i.file_size for i in info) > 500_000_000:
+        if len(info) > MAX_ARCHIVE_FILES or sum(i.file_size for i in info) > MAX_EXPANDED_BYTES:
             raise ValueError('ZIP expansion limit exceeded')
         if any(i.filename.startswith('/') or '..' in Path(i.filename).parts or '\\' in i.filename or PureWindowsPath(i.filename).drive for i in info):
             raise ValueError('Unsafe archive path')
@@ -133,18 +150,26 @@ def import_zip(content: bytes) -> dict:
         # A valid-looking archive must pass the same layout gate as creation.
         from . import templates
         templates.page_layout(obj, 0)
+        archived_files = {i.filename for i in info if not i.is_dir()}
         for key,record in obj['glyphs'].items():
             if not key.isascii() or not key.isdecimal() or key != str(int(key)) or int(key) not in charset or not isinstance(record,dict):
                 raise ValueError('Invalid glyph index')
             variants=record.get('variants',[])
             if not isinstance(variants,list) or not variants or type(record.get('selected')) is not int or not 0<=record['selected']<len(variants):
                 raise ValueError('Invalid glyph variants')
-            for v in variants:
+            if record.get('codepoint') != int(key) or record.get('char') != chr(int(key)):
+                raise ValueError('Inconsistent glyph identity')
+            for index,v in enumerate(variants,1):
                 directory=v.get('directory','') if isinstance(v,dict) else ''
                 if not isinstance(directory,str) or not re.fullmatch(r'glyphs/[0-9A-F]{6}/v[0-9]{3,6}',directory) or directory.split('/')[1]!=f'{int(key):06X}':
                     raise ValueError('Invalid glyph file directory')
                 if not isinstance(v.get('source'),str) or not re.fullmatch(r'scans/[a-zA-Z0-9_.-]+\.png',v['source']):
                     raise ValueError('Invalid source path')
+                if directory != f'glyphs/{int(key):06X}/v{index:03d}':
+                    raise ValueError('Nonsequential glyph version directory')
+                required = {v['source'], *(f'{directory}/{name}' for name in ('raw.png','mask.png','ink.svg'))}
+                if not required <= archived_files:
+                    raise ValueError('Archive is missing referenced glyph or scan files')
         new = str(uuid.uuid4())
         dest = project_dir(new)
         dest.mkdir(parents=True)
@@ -156,6 +181,8 @@ def import_zip(content: bytes) -> dict:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with z.open(entry) as inp, target.open('wb') as out:
                     shutil.copyfileobj(inp, out)
+            for folder in ('scans','glyphs','exports'):
+                (dest / folder).mkdir(exist_ok=True)
             obj['id'] = new
             save(obj)
         except Exception:
