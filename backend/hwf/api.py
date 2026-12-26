@@ -1,7 +1,7 @@
 """Local-only FastAPI; no cloud calls or arbitrary user-controlled file paths."""
 from __future__ import annotations
 from pathlib import Path
-import io, os, json, math
+import io, os, json, math, zipfile
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.responses import Response, FileResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -50,7 +50,6 @@ def project_create(body:CreateProject):
             raise ValueError('Invalid paper format')
         cps=charsets.get_charset(body.charset,body.custom_text)
         p=storage.create(body.font_name,cps,body.page_size,body.orientation,body.cols,body.rows)
-        templates.page_layout(p,0) # reject grids that cannot fit on the chosen sheet
         return project_details(p)
     except (ValueError,OSError) as e: raise HTTPException(status_code=422,detail=str(e)) from e
 
@@ -118,7 +117,9 @@ def glyph_asset(pid:str,cp:int,kind:str):
     if not record: raise HTTPException(status_code=404,detail='Glyph not found')
     directory=record['variants'][record['selected']]['directory']
     f=storage.project_dir(pid)/directory/({'raw':'raw.png','mask':'mask.png','svg':'ink.svg'}[kind])
-    return FileResponse(f,media_type='image/svg+xml' if kind=='svg' else 'image/png')
+    return FileResponse(f,media_type='image/svg+xml' if kind=='svg' else 'image/png',
+                        headers={'Content-Security-Policy': "sandbox; default-src 'none'",
+                                 'X-Content-Type-Options': 'nosniff'} if kind=='svg' else None)
 
 
 @app.put('/api/projects/{pid}/glyphs/{cp}')
@@ -160,7 +161,9 @@ def export_artifact(pid:str,filename:str):
 @app.get('/api/projects/{pid}/archive')
 def archive(pid:str):
     lookup(pid)
-    return Response(storage.export_zip(pid),media_type='application/zip',headers={'Content-Disposition':'attachment; filename="HandwriteFont-project.zip"'})
+    try: content=storage.export_zip(pid)
+    except (ValueError,OSError) as e:raise HTTPException(status_code=422,detail=str(e)) from e
+    return Response(content,media_type='application/zip',headers={'Content-Disposition':'attachment; filename="HandwriteFont-project.zip"'})
 
 
 @app.post('/api/projects/import')
@@ -168,7 +171,7 @@ async def import_archive(file:UploadFile=File(...)):
     try:
         content=await file.read(100_000_001)
         return project_details(storage.import_zip(content))
-    except (ValueError,OSError,KeyError,RuntimeError) as e:raise HTTPException(status_code=422,detail=str(e)) from e
+    except (ValueError,OSError,KeyError,RuntimeError,zipfile.BadZipFile) as e:raise HTTPException(status_code=422,detail=str(e)) from e
 
 # The static frontend is registered LAST, so every /api route takes precedence.
 from fastapi.staticfiles import StaticFiles

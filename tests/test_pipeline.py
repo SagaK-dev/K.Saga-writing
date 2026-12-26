@@ -181,3 +181,141 @@ def test_api_create_template_and_build():
 def test_invalid_file():
     with pytest.raises(ValueError):
         scanner.decode_upload(b'not a real image','foo.png')
+
+
+def test_invalid_grid_does_not_persist_project():
+    client = TestClient(app)
+    response = client.post('/api/projects', json={'font_name':'Test','charset':'custom',
+                           'custom_text':'A','cols':12,'rows':18,'orientation':'landscape'})
+    assert response.status_code == 422
+    assert client.get('/api/projects').json() == []
+
+
+def test_invalid_zip_returns_client_error():
+    client = TestClient(app)
+    response = client.post('/api/projects/import', files={'file':('bad.zip',b'bad','application/zip')})
+    assert response.status_code == 422
+    assert client.get('/api/projects').json() == []
+
+
+@pytest.mark.parametrize('path', ['C:/outside.txt', '../outside/'])
+def test_import_rejects_windows_drive_and_unsafe_directories(path):
+    p = project('あ')
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf,'w') as z:
+        z.writestr(path, 'bad')
+        z.writestr('project.json',json.dumps(p))
+    with pytest.raises(ValueError, match='Unsafe archive'):
+        storage.import_zip(buf.getvalue())
+
+
+def test_svg_asset_has_active_content_restrictions():
+    p = project('あ')
+    scanner.read_page(ink_image(p),p)
+    response = TestClient(app).get(f"/api/projects/{p['id']}/glyphs/{ord('あ')}/asset/svg")
+    assert response.status_code == 200
+    assert response.headers['content-security-policy'] == "sandbox; default-src 'none'"
+    assert response.headers['x-content-type-options'] == 'nosniff'
+
+
+@pytest.mark.parametrize('updates', [
+    {'cols': 0},
+    {'cols': 12, 'rows': 18, 'orientation': 'landscape'},
+    {'cols': '6'},
+    {'font_name': None},
+    {'charset': [0xD800]},
+    {'charset': [65,65]},
+    {'id': 123},
+    {'created_at': None},
+    {'glyphs': {'12354': {'selected': 0, 'variants': [{'directory': 123, 'source': 'scans/test.png'}]}}},
+])
+def test_import_rejects_invalid_metadata_without_persistence(updates):
+    p = project('あ')
+    existing = [d['id'] for d in storage.list_projects()]
+    p.update(updates)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf,'w') as z:
+        z.writestr('project.json', json.dumps(p))
+    client = TestClient(app)
+    response = client.post('/api/projects/import', files={'file':('bad.zip',buf.getvalue(),'application/zip')})
+    assert response.status_code == 422, response.text
+    assert [d['id'] for d in storage.list_projects()] == existing
+
+
+@pytest.mark.parametrize('names', [
+    ('scans/a.png', 'scans//a.png'),
+    ('scans/a.png', 'scans/A.PNG'),
+    ('scans/a.png', 'scans/a.png:stream'),
+])
+def test_import_rejects_portable_path_aliases(names):
+    p = project('あ')
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf,'w') as z:
+        z.writestr('project.json', json.dumps(p))
+        for name in names:
+            z.writestr(name, 'data')
+    client = TestClient(app)
+    response = client.post('/api/projects/import', files={'file':('bad.zip',buf.getvalue(),'application/zip')})
+    assert response.status_code == 422, response.text
+    assert len(storage.list_projects()) == 1
+
+
+def test_empty_project_archive_can_be_scanned_after_import():
+    p = project('あ')
+    imported = storage.import_zip(storage.export_zip(p['id']))
+    result = scanner.read_page(ink_image(imported), imported)
+    assert result['accepted'] == [ord('あ')]
+    assert fonts.build(imported)['generated'] == 1
+
+
+def test_scanned_archive_roundtrip_and_reprocess():
+    p = project('あ')
+    scanner.read_page(ink_image(p), p)
+    imported = storage.import_zip(storage.export_zip(p['id']))
+    result = scanner.reprocess(imported, ord('あ'))
+    assert result['directory'].endswith('/v002')
+    assert fonts.build(imported)['generated'] == 1
+
+
+@pytest.mark.parametrize('missing', ['raw.png','mask.png','ink.svg','scan'])
+def test_import_rejects_missing_referenced_files(missing):
+    p = project('あ')
+    scanner.read_page(ink_image(p), p)
+    variant = p['glyphs'][str(ord('あ'))]['variants'][0]
+    remove = variant['source'] if missing == 'scan' else variant['directory'] + '/' + missing
+    buf = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(storage.export_zip(p['id']))) as original:
+        with zipfile.ZipFile(buf,'w') as z:
+            for entry in original.infolist():
+                if entry.filename != remove:
+                    z.writestr(entry, original.read(entry))
+    client = TestClient(app)
+    response = client.post('/api/projects/import',files={'file':('incomplete.zip',buf.getvalue(),'application/zip')})
+    assert response.status_code == 422, response.text
+    assert len(storage.list_projects()) == 1
+
+
+def test_archive_export_rejects_limit_instead_of_silent_omission(monkeypatch):
+    p = project('あ')
+    root = storage.project_dir(p['id'])
+    dummy = root / 'scans' / 'large.png'
+    with dummy.open('wb') as f:
+        f.truncate(100_000_000)
+    monkeypatch.setattr(storage, 'MAX_EXPANDED_BYTES', 100_000)
+    response = TestClient(app).get(f"/api/projects/{p['id']}/archive")
+    assert response.status_code == 422
+    assert dummy.stat().st_size == 100_000_000
+
+
+def test_archive_export_rejects_symbolic_links(tmp_path):
+    p = project('あ')
+    outside = tmp_path / 'outside.txt'
+    outside.write_text('synthetic outside project')
+    link = storage.project_dir(p['id']) / 'scans' / 'link.txt'
+    try:
+        link.symlink_to(outside)
+    except (OSError,NotImplementedError):
+        pytest.skip('symlink unavailable')
+    response = TestClient(app).get(f"/api/projects/{p['id']}/archive")
+    assert response.status_code == 422
+    assert outside.read_text() == 'synthetic outside project'
