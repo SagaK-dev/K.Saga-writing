@@ -258,3 +258,64 @@ def test_import_rejects_portable_path_aliases(names):
     response = client.post('/api/projects/import', files={'file':('bad.zip',buf.getvalue(),'application/zip')})
     assert response.status_code == 422, response.text
     assert len(storage.list_projects()) == 1
+
+
+def test_empty_project_archive_can_be_scanned_after_import():
+    p = project('あ')
+    imported = storage.import_zip(storage.export_zip(p['id']))
+    result = scanner.read_page(ink_image(imported), imported)
+    assert result['accepted'] == [ord('あ')]
+    assert fonts.build(imported)['generated'] == 1
+
+
+def test_scanned_archive_roundtrip_and_reprocess():
+    p = project('あ')
+    scanner.read_page(ink_image(p), p)
+    imported = storage.import_zip(storage.export_zip(p['id']))
+    result = scanner.reprocess(imported, ord('あ'))
+    assert result['directory'].endswith('/v002')
+    assert fonts.build(imported)['generated'] == 1
+
+
+@pytest.mark.parametrize('missing', ['raw.png','mask.png','ink.svg','scan'])
+def test_import_rejects_missing_referenced_files(missing):
+    p = project('あ')
+    scanner.read_page(ink_image(p), p)
+    variant = p['glyphs'][str(ord('あ'))]['variants'][0]
+    remove = variant['source'] if missing == 'scan' else variant['directory'] + '/' + missing
+    buf = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(storage.export_zip(p['id']))) as original:
+        with zipfile.ZipFile(buf,'w') as z:
+            for entry in original.infolist():
+                if entry.filename != remove:
+                    z.writestr(entry, original.read(entry))
+    client = TestClient(app)
+    response = client.post('/api/projects/import',files={'file':('incomplete.zip',buf.getvalue(),'application/zip')})
+    assert response.status_code == 422, response.text
+    assert len(storage.list_projects()) == 1
+
+
+def test_archive_export_rejects_limit_instead_of_silent_omission(monkeypatch):
+    p = project('あ')
+    root = storage.project_dir(p['id'])
+    dummy = root / 'scans' / 'large.png'
+    with dummy.open('wb') as f:
+        f.truncate(100_000_000)
+    monkeypatch.setattr(storage, 'MAX_EXPANDED_BYTES', 100_000)
+    response = TestClient(app).get(f"/api/projects/{p['id']}/archive")
+    assert response.status_code == 422
+    assert dummy.stat().st_size == 100_000_000
+
+
+def test_archive_export_rejects_symbolic_links(tmp_path):
+    p = project('あ')
+    outside = tmp_path / 'outside.txt'
+    outside.write_text('synthetic outside project')
+    link = storage.project_dir(p['id']) / 'scans' / 'link.txt'
+    try:
+        link.symlink_to(outside)
+    except (OSError,NotImplementedError):
+        pytest.skip('symlink unavailable')
+    response = TestClient(app).get(f"/api/projects/{p['id']}/archive")
+    assert response.status_code == 422
+    assert outside.read_text() == 'synthetic outside project'
